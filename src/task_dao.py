@@ -5,8 +5,10 @@ None, except that delete_task returns False. Invalid inputs raise ValueError
 and SQLite constraint violations propagate as sqlite3.IntegrityError.
 """
 
+import hashlib
+import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from uuid import UUID, uuid4
 
 from .database import DEFAULT_DB_PATH, get_connection
@@ -14,6 +16,10 @@ from .database import DEFAULT_DB_PATH, get_connection
 
 _TASK_FIELDS = ("title", "priority", "deadline", "status", "source_message")
 _STEP_FIELDS = ("title", "done")
+
+
+class TaskEditConflict(Exception):
+    """The saved task changed or disappeared while the user was editing it."""
 
 
 def _validate_id(value):
@@ -89,11 +95,21 @@ def _read_tasks(connection, task_id=None):
     return tasks
 
 
-def create_task(task, db_path=None):
+@contextmanager
+def _transaction(db_path):
+    """Reserve the writer before reading state used to decide a mutation."""
+    path = DEFAULT_DB_PATH if db_path is None else db_path
+    with closing(get_connection(path)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        yield connection
+
+
+def create_task(task, db_path=None, *, submission_id=None, creation_kind="manual"):
     """Save a confirmed task and its ordered steps atomically and return the saved record.
 
     Invalid input shapes raise ValueError. SQLite reports duplicate IDs and
-    schema constraint violations as sqlite3.IntegrityError.
+    schema constraint violations as sqlite3.IntegrityError. An optional submission
+    UUID identifies the original normalized request, independent of later edits.
     """
     task_id = _record_id(task)
     steps = task.get("steps", [])
@@ -109,14 +125,34 @@ def create_task(task, db_path=None):
     placeholders = ", ".join("?" for _ in columns)
     insert = f"INSERT INTO tasks ({', '.join(columns)}) VALUES ({placeholders})"
 
-    path = DEFAULT_DB_PATH if db_path is None else db_path
-    with closing(get_connection(path)) as connection, connection:
+    with _transaction(db_path) as connection:
+        if submission_id is not None:
+            submission_id = str(UUID(_validate_id(submission_id)))
+            payload = json.dumps([creation_kind, task], sort_keys=True, separators=(",", ":"))
+            digest = hashlib.sha256(payload.encode()).hexdigest()
+            receipt = connection.execute(
+                "SELECT task_id, request_hash FROM task_submissions WHERE submission_id = ?",
+                (submission_id,),
+            ).fetchone()
+            if receipt is not None:
+                saved_id, original = receipt
+                if original != digest:
+                    raise ValueError("Submission ID already used for a different request.")
+                if saved_id is None:
+                    raise ValueError("This submission's task has been deleted.")
+                return _read_tasks(connection, saved_id)[0]
+
         connection.execute(insert, values)
         for position, step in enumerate(steps):
             step_id, title, done = _step_values(step)
             connection.execute(
                 "INSERT INTO steps (id, task_id, title, position, done) VALUES (?, ?, ?, ?, ?)",
                 (step_id, task_id, title, position, done),
+            )
+        if submission_id is not None:
+            connection.execute(
+                "INSERT INTO task_submissions (submission_id, task_id, request_hash) VALUES (?, ?, ?)",
+                (submission_id, task_id, digest),
             )
         return _read_tasks(connection, task_id)[0]
 
@@ -167,6 +203,135 @@ def update_task(task_id, updates, db_path=None):
     return _write_and_read(
         task_id, f"UPDATE tasks SET {assignments} WHERE id = ?", values + (task_id,), db_path
     )
+
+
+def _edit_steps(connection, task_id, steps):
+    """Apply a complete ordered checklist. Existing IDs are references, never inserts."""
+    if not isinstance(steps, list):
+        raise ValueError("Steps must be an ordered list of dictionaries.")
+    existing = dict(connection.execute(
+        "SELECT id, position FROM steps WHERE task_id = ?", (task_id,)
+    ))
+    retained = set()
+    for step in steps:
+        if not isinstance(step, dict) or step.keys() - {"id", "title", "done"}:
+            raise ValueError("Expected a step dictionary with title and optional id.")
+        _validate_title(step.get("title"))
+        if "done" in step and not isinstance(step["done"], bool):
+            raise ValueError("Step done must be a boolean")
+        if "id" in step:
+            step_id = _validate_id(step["id"])
+            if step_id not in existing or step_id in retained:
+                raise ValueError("Unknown or repeated step ID for this task.")
+            retained.add(step_id)
+        elif step.get("done"):
+            raise ValueError("New steps start incomplete.")
+
+    connection.executemany(
+        "DELETE FROM steps WHERE task_id = ? AND id = ?",
+        [(task_id, step_id) for step_id in existing.keys() - retained],
+    )
+    # Park retained rows above both position ranges before swapping unique positions.
+    if retained:
+        offset = max(max(existing.values()) + 1, len(steps))
+        connection.execute(
+            "UPDATE steps SET position = position + ? WHERE task_id = ?", (offset, task_id)
+        )
+    for position, step in enumerate(steps):
+        if "id" in step:
+            connection.execute(
+                "UPDATE steps SET title = ?, position = ? WHERE task_id = ? AND id = ?",
+                (step["title"], position, task_id, step["id"]),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO steps (id, task_id, title, position) VALUES (?, ?, ?, ?)",
+                (str(uuid4()), task_id, step["title"], position),
+            )
+    return len(steps) > len(retained)
+
+
+def _check_original(current, original, updates):
+    """Compare only the fields this edit could overwrite, under the writer lock."""
+    if current is None:
+        raise TaskEditConflict("This task was deleted. Refresh the task list.")
+    fields = set(updates)
+    if "steps" in fields:
+        # A replacement can reopen the parent. List equality includes order, IDs,
+        # titles and completion, even when several titles are identical.
+        fields.add("status")
+    if not fields.issubset(original):
+        raise ValueError("Incomplete original task snapshot.")
+    if any(current[key] != original[key] for key in fields):
+        raise TaskEditConflict("This task changed. Reload it and review your edits.")
+
+
+def edit_task(task_id, updates, db_path=None, *, original=None):
+    """Atomically edit a task. Omit original only for unconditional writes."""
+    _validate_id(task_id)
+    fields = ("title", "priority", "deadline")
+    if not isinstance(updates, dict) or not updates or updates.keys() - set(fields) - {"steps"}:
+        raise ValueError("Expected task title, priority, deadline or steps.")
+    metadata = {key: updates[key] for key in fields if key in updates}
+    _validate_task_fields(metadata)
+    if original is not None and (not isinstance(original, dict) or original.get("id") != task_id):
+        raise ValueError("The original snapshot must belong to this task.")
+    with _transaction(db_path) as connection:
+        records = _read_tasks(connection, task_id)
+        current = records[0] if records else None
+        if original is not None:
+            _check_original(current, original, updates)
+        if current is None:
+            return None
+        if "steps" in updates:
+            added = _edit_steps(connection, task_id, updates["steps"])
+            if added and current["status"] == "completed":
+                metadata["status"] = "in_progress"
+        if metadata:
+            assignments, values = _assignments(metadata, _TASK_FIELDS)
+            connection.execute(
+                f"UPDATE tasks SET {assignments} WHERE id = ?", values + (task_id,)
+            )
+        return _read_tasks(connection, task_id)[0]
+
+
+def set_coordinated_completion(task_id, done, db_path=None, *, step_id=None):
+    """Apply one explicit checkbox action. Repeated checks are not new transitions."""
+    _validate_id(task_id)
+    if not isinstance(done, bool):
+        raise ValueError("Completion must be a boolean.")
+    if step_id is not None:
+        _validate_id(step_id)
+    with _transaction(db_path) as connection:
+        records = _read_tasks(connection, task_id)
+        if not records:
+            return None
+        current = records[0]
+        status = current["status"]
+        if step_id is None:
+            if done:
+                connection.execute("UPDATE steps SET done = 1 WHERE task_id = ? AND done = 0",
+                                   (task_id,))
+                status = "completed"
+            elif status == "completed":
+                status = "in_progress"
+        else:
+            steps = current["steps"]
+            step = next((item for item in steps if item["id"] == step_id), None)
+            if step is None:
+                return None
+            if step["done"] == done:
+                return current
+            connection.execute("UPDATE steps SET done = ? WHERE task_id = ? AND id = ?",
+                               (done, task_id, step_id))
+            step["done"] = done
+            if all(item["done"] for item in steps):
+                status = "completed"
+            elif status == "completed":
+                status = "in_progress"
+        if status != current["status"]:
+            connection.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, task_id))
+        return _read_tasks(connection, task_id)[0]
 
 
 def delete_task(task_id, db_path=None):

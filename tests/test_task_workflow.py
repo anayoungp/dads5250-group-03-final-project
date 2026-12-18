@@ -46,6 +46,45 @@ class TaskWorkflowTests(unittest.TestCase):
         self.assertEqual([step["done"] for step in task["steps"]], [False, True])
         self.assertFalse(task["done"])
 
+    def test_metadata_only_edits_preserve_reopened_task_and_completed_steps(self):
+        draft = {"title": "Report", "priority": "medium", "deadline": "2027-01-01",
+                 "steps": ["Draft", "Review", "Publish"]}
+        for field, value in (("title", "New report"), ("priority", "high"),
+                             ("deadline", "2028-02-29")):
+            with self.subTest(field=field):
+                task = make_task(draft)
+                original_ids = [s["id"] for s in task["steps"]]
+                set_task_done(task, True)
+                set_task_done(task, False)
+                edit_task(task, {**draft, field: value})
+                self.assertEqual(task[field], value)
+                self.assertFalse(task["done"])
+                self.assertEqual([s["id"] for s in task["steps"]], original_ids)
+                self.assertEqual([s["done"] for s in task["steps"]], [True, True, True])
+
+    def test_reordering_does_not_recomplete_and_adding_a_step_reopens(self):
+        task = make_task({"title": "Plan", "steps": ["A", "B"]})
+        set_task_done(task, True)
+        set_task_done(task, False)
+        edit_task(task, {"title": "Plan", "steps": ["B", "A"]})
+        self.assertFalse(task["done"])
+        set_task_done(task, True)
+        edit_task(task, {"title": "Plan", "steps": ["B", "A", "C"]})
+        self.assertFalse(task["done"])
+        self.assertEqual([s["done"] for s in task["steps"]], [True, True, False])
+
+    def test_duplicate_text_edit_does_not_guess_which_completed_step_survived(self):
+        task = make_task({"title": "Plan", "steps": ["Read", "Read"]})
+        set_step_done(task, task["steps"][0]["id"], True)
+        ids = [step["id"] for step in task["steps"]]
+        edit_task(task, {"priority": "high"})
+        self.assertEqual(task["priority"], "high")
+        with self.assertRaises(ValueError):
+            edit_task(task, {"title": "Changed", "steps": ["Read"]})
+        self.assertEqual(task["title"], "Plan")
+        self.assertEqual([s["id"] for s in task["steps"]], ids)
+        self.assertEqual([s["done"] for s in task["steps"]], [True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

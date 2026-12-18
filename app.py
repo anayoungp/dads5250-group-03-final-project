@@ -1,16 +1,19 @@
 """Streamlit workspace for the AI Productivity Assistant prototype."""
 
 from html import escape
-from datetime import date
 import streamlit as st
 import hashlib
 
 # Import the chat service helper.
 from src.chat_service import process_chat
+from src import calendar_planning
+from src.chat_validation import AgentResponse, validate_input
 from src.document_service import (extract_document_text, build_document_context)
-from src.task_workflow import (make_task, normalize_saved_task, edit_task,
-                               set_task_done, set_step_done, task_context,
-                               deadline_label)
+from src.task_planning import (PRIORITY_PROMPT, planning_context, ranked_open_tasks,
+                               requests_prioritization)
+from src.task_ui import (begin_edit, completion_checkbox, creation_form, load_tasks, task_editor)
+from src.task_workflow import (normalize_saved_task, task_context,
+                               deadline_is_overdue, deadline_label)
 
 
 st.set_page_config(
@@ -103,10 +106,18 @@ def open_task(task_id):
 def get_ai_reply(message, task_id=None):
     """Process a message using the AI chat service."""
 
+    if task_id is None and requests_prioritization(message):
+        context = planning_context(st.session_state.tasks)
+        if context is None:
+            return AgentResponse(
+                message="No open tasks to prioritize. Add a task or approve a suggestion first."
+            )
+        return process_chat(message, [], "", planning_context=context)
+
     history = [
         {"role": item["role"], "content": item["content"]}
         for item in st.session_state.messages
-        if item["task_id"] == task_id
+        if item["task_id"] == task_id and not item.get("calendar")
     ]
 
     # Get documents associated with this conversation.
@@ -149,58 +160,24 @@ def format_task_reply(suggested_tasks, approved_tasks=()):
     return "\n\n".join(sections)
 
 
-def save_suggested_task(message, task_index, draft):
-    """Save a reviewed draft, then remove only that suggestion from the reply."""
-    saved = make_task(draft, message.get("source_message"))
-    st.session_state.tasks.append(saved)
-    message["suggested_tasks"].pop(task_index)
-    message.setdefault("approved_tasks", []).append(saved)
-    message["content"] = format_task_reply(
-        message["suggested_tasks"], message["approved_tasks"]
-    )
+service = load_tasks()
+saved_by_id = {task["id"]: task for task in st.session_state.tasks}
+for message in st.session_state.messages:
+    if message.get("approved_tasks"):
+        approved = [saved_by_id[item["id"]] for item in message["approved_tasks"]
+                    if item["id"] in saved_by_id]
+        message["approved_tasks"] = approved
+        message["content"] = format_task_reply(message["suggested_tasks"], approved)
 
-
-def task_form(form_key, initial=None, submit_label="Add to my tasks"):
-    """Use one review form for suggestions, manual creation, and edits."""
-    initial = initial or {}
-    with st.form(form_key):
-        title = st.text_input("Task title", value=initial.get("title", ""))
-        options = ["Not set", "Low", "Medium", "High"]
-        current = initial["priority"].title() if initial.get("priority") else "Not set"
-        priority = st.selectbox("Priority", options, index=options.index(current))
-        deadline = st.text_input("Deadline (YYYY-MM-DD, optional)",
-                                 value=initial.get("deadline") or "")
-        steps = st.text_area("Steps (one per line)", value="\n".join(
-            step["title"] if isinstance(step, dict) else step
-            for step in initial.get("steps", [])))
-        submitted = st.form_submit_button(submit_label)
-    if not submitted:
-        return None
-    return {"title": title, "priority": None if priority == "Not set" else priority.lower(),
-            "deadline": deadline.strip() or None,
-            "steps": [step.strip() for step in steps.splitlines() if step.strip()]}
-
-
-def update_task_checkbox(task):
-    set_task_done(task, st.session_state[f"task_done_{task['id']}"])
-    for step in task["steps"]:
-        st.session_state[f"step_done_{step['id']}"] = step["done"]
-
-
-def update_step_checkbox(task, step_id):
-    set_step_done(task, step_id, st.session_state[f"step_done_{step_id}"])
-    st.session_state[f"task_done_{task['id']}"] = task["done"]
-
-
-def refresh_task_reply(task_id):
-    """Keep a saved suggestion's chat breakdown aligned with later task edits."""
-    for message in st.session_state.messages:
-        if any(item["id"] == task_id for item in message.get("approved_tasks", [])):
-            message["content"] = format_task_reply(
-                message.get("suggested_tasks", []), message["approved_tasks"])
 
 def send_example(message):
     st.session_state.example_prompt = message
+
+
+def request_calendar(message):
+    st.session_state.active_task_id = None
+    show_page("Conversation")
+    send_example(message)
 
 
 st.html(
@@ -233,6 +210,9 @@ if page == "Conversation":
         st.subheader(active_task["title"])
         if active_task["source_message"]:
             st.caption(f'Created from your message: “{active_task["source_message"]}”')
+    elif st.session_state.active_task_id is not None:
+        st.warning("This task is no longer available.")
+    if st.session_state.active_task_id is not None:
         if st.button("Back to general conversation"):
             st.session_state.active_task_id = None
             st.rerun()
@@ -353,49 +333,58 @@ if page == "Conversation":
         examples = (
             ("Plan a project", "Plan my final project"),
             ("Break down a task", "Break down a big task"),
-            ("Prioritize my day", "Help me decide what to do first"),
+            ("Prioritize my day", PRIORITY_PROMPT),
         )
         for column, (label, example) in zip(st.columns(3, gap="small"), examples):
             with column:
                 st.button(label, key=f"example_{example}", on_click=send_example,
                           args=(example,), use_container_width=True)
 
-    for index, message in enumerate(visible_messages):
+    for message in visible_messages:
         role = message["role"]
         if role == "user":
             st.html(f'<div class="app-user-row"><div class="app-user-bubble">{escape(message["content"])}</div></div>')
         else:
             with st.chat_message("assistant", avatar=":material/auto_awesome:"):
-                st.markdown(message["content"])
+                if message.get("calendar"):
+                    st.text(message["content"])
+                else:
+                    st.markdown(message["content"])
                 suggestions = message.get("suggested_tasks", [])
                 if suggestions:
                     with st.popover("＋ Create task"):
                         for task_index, task in enumerate(suggestions):
                             st.caption("Review this suggestion before saving")
-                            draft = task_form(f"review_task_{index}_{task_index}", task)
-                            if draft is not None:
-                                try:
-                                    save_suggested_task(message, task_index, draft)
-                                except ValueError:
-                                    st.error("Enter a task title and a valid deadline (YYYY-MM-DD), if provided.")
-                                else:
-                                    st.rerun()
+                            saved = creation_form(service, task, message.get("source_message"))
+                            if saved is not None:
+                                suggestions.pop(task_index)
+                                message.setdefault("approved_tasks", []).append(saved)
+                                st.rerun()
 
     if prompt and prompt.strip():
         prompt = prompt.strip()
         task_id = st.session_state.active_task_id
+        request = calendar_planning.calendar_request(prompt)
         st.html(f'<div class="app-user-row"><div class="app-user-bubble">{escape(prompt)}</div></div>')
         try:
             with st.chat_message("assistant", avatar=":material/auto_awesome:"):
                 with st.spinner("Thinking..."):
-                    response = get_ai_reply(prompt, task_id)
+                    if request:
+                        validate_input(prompt, [])
+                        tasks = st.session_state.tasks
+                        if task_id is not None:
+                            tasks = [task for task in tasks if task["id"] == task_id]
+                        response = AgentResponse(message=calendar_planning.calendar_reply(request, tasks))
+                    else:
+                        response = get_ai_reply(prompt, task_id)
 
             suggested_tasks = [task.model_dump() for task in response.tasks]
             st.session_state.messages.append({
-                "role": "user", "content": prompt, "task_id": task_id,
+                "role": "user", "content": prompt, "task_id": task_id, "calendar": bool(request),
             })
             st.session_state.messages.append({
                 "role": "assistant",
+                "calendar": bool(request),
                 "content": (format_task_reply(suggested_tasks)
                             if suggested_tasks else response.message),
                 "task_id": task_id,
@@ -424,17 +413,17 @@ elif page == "Tasks":
 
     with st.popover("＋ Add task"):
         st.caption("Add a task with the same details available in chat.")
-        draft = task_form("manual_task")
-        if draft is not None:
-            try:
-                tasks.append(make_task(draft))
-            except ValueError as error:
-                st.error(str(error))
-            else:
-                st.rerun()
+        if creation_form(service) is not None:
+            st.rerun()
 
-    selected_filter = st.radio("Show tasks", ("All tasks", "In progress", "Completed"),
-                               key="task_filter", horizontal=True, label_visibility="collapsed")
+    task_editor(service, tasks)
+    filters, sorting = st.columns([2, 1], vertical_alignment="center")
+    selected_filter = filters.radio("Show tasks", ("All tasks", "In progress", "Completed"),
+                                    key="task_filter", horizontal=True, label_visibility="collapsed")
+    order = sorting.selectbox("Task order", ("Default order", "Recommended order"),
+                              key="task_order", label_visibility="collapsed")
+    if order == "Recommended order":
+        tasks = ranked_open_tasks(tasks) + [task for task in tasks if task["done"]]
     shown = [task for task in tasks if selected_filter == "All tasks" or
              (task["done"] if selected_filter == "Completed" else not task["done"])]
     if not shown:
@@ -445,15 +434,12 @@ elif page == "Tasks":
         with st.container(border=True):
             check_col, title_col = st.columns([1, 12], vertical_alignment="center")
             with check_col:
-                st.checkbox("Complete task", value=task["done"],
-                            key=f"task_done_{task_id}", label_visibility="collapsed",
-                            on_change=update_task_checkbox, args=(task,))
+                completion_checkbox(task)
             with title_col:
                 st.markdown(f"**{escape(task['title'])}**")
             priority = task.get("priority")
             priority_class = f"task-priority-{priority}" if priority else ""
-            overdue = bool(task.get("deadline") and not task["done"] and
-                           date.fromisoformat(task["deadline"]) < date.today())
+            overdue = not task["done"] and deadline_is_overdue(task.get("deadline"))
             deadline_class = "task-overdue" if overdue else ""
             st.html(
                 '<div class="task-meta">'
@@ -471,24 +457,13 @@ elif page == "Tasks":
             with st.expander("Steps and actions", expanded=task_id == first_active):
                 if steps:
                     for step in steps:
-                        st.checkbox(step["title"], value=step["done"],
-                                    key=f"step_done_{step['id']}",
-                                    on_change=update_step_checkbox,
-                                    args=(task, step["id"]))
+                        completion_checkbox(task, step)
                 else:
                     st.caption("No steps added yet.")
                 edit_col, chat_col = st.columns(2)
                 with edit_col:
-                    with st.popover("✎ Edit task"):
-                        edited = task_form(f"edit_task_{task_id}", task, "Save changes")
-                        if edited is not None:
-                            try:
-                                edit_task(task, edited)
-                                refresh_task_reply(task_id)
-                            except ValueError as error:
-                                st.error(str(error))
-                            else:
-                                st.rerun()
+                    st.button("✎ Edit task", key=f"edit_{task_id}", on_click=begin_edit,
+                              args=(task,), disabled="task_editor" in st.session_state)
                 with chat_col:
                     st.button("▢ Open task chat", key=f"discuss_{task_id}",
                               on_click=open_task, args=(task_id,))
@@ -549,11 +524,11 @@ else:
               <div class="integrations-card-title"><h3 id="integrations-calendar">Google Calendar</h3><p>Scheduling &amp; availability</p></div>
               <span class="integrations-read-only">Read-only</span>
             </div>
-            <p>Calendar availability can provide context for task prioritization, deadline suggestions, and realistic planning.</p>
+            <p>Check free time or plan focus blocks for your open tasks. No events are created or changed.</p>
             <h4 class="integrations-benefits-title">How it helps</h4>
             <ul class="integrations-benefits">
               <li><span class="integrations-check" aria-hidden="true">✓</span>Identify available time slots</li>
-              <li><span class="integrations-check" aria-hidden="true">✓</span>Suggest realistic deadlines</li>
+              <li><span class="integrations-check" aria-hidden="true">✓</span>Estimate time for prioritized tasks</li>
               <li><span class="integrations-check" aria-hidden="true">✓</span>Plan around existing commitments</li>
             </ul>
           </section>
@@ -561,3 +536,14 @@ else:
         </section>
         """
     )
+    if calendar_planning.enabled():
+        st.caption("Read-only · 09:00–17:00 local time. Planning sends open task summaries and "
+                   "a focus length limit to the AI. Calendar times stay local.")
+        day = st.radio("Calendar day", ("Today", "Tomorrow"), horizontal=True)
+        check, plan = st.columns(2)
+        check.button("Check availability", on_click=request_calendar,
+                     args=(f"{calendar_planning.CHECK} {day.lower()}",))
+        plan.button("Plan my tasks", on_click=request_calendar,
+                    args=(f"{calendar_planning.PLAN} {day.lower()}",))
+    else:
+        st.caption(calendar_planning.DISABLED)

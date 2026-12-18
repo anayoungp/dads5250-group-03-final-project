@@ -4,20 +4,29 @@ DADS5250 Group 3 final project. The goal is a conversational productivity assist
 
 ## What works now
 
-The current app supports these local workflows:
+1. Use **Conversation** for AI replies, suggested tasks, and PDF, DOCX, TXT, or MD attachments. Review and edit suggestions in **Create task** before choosing **Add to my tasks**.
+2. Add or edit tasks in **Tasks**, track individual steps, filter by completion, and switch between **Default order** and **Recommended order**.
+3. Open a task chat to discuss its current details. For advice based on saved open tasks, choose **Prioritize my day** on the welcome screen or type "Prioritize my tasks" in general chat.
+4. With local Google Calendar enabled, use **Integrations** to check availability or request a suggested work plan. The integration is read-only.
 
-1. Use **Conversation** for AI replies, suggested tasks, and PDF, DOCX, TXT, or MD attachments. The OpenAI API key is needed only when sending a chat message.
-2. Review suggestions before saving them, or add a task directly in **Tasks**. Track completion for tasks and individual steps.
-3. Open a task chat to discuss its saved context. Messages, tasks, and extracted document text are held in the current Streamlit session.
-4. **Integrations** describes document support and the separate read-only Google Calendar tool. The calendar tool is not connected to the hosted UI.
+| Capability | Default local and hosted settings | Optional local settings |
+| --- | --- | --- |
+| Tasks and progress | Separate Streamlit session per visitor | SQLite persistence across restarts |
+| Messages and uploaded document context | Current session only | Current session only |
+| AI chat and prioritization | Requires an OpenAI API key | Same |
+| Google Calendar | Disabled | Desktop OAuth for the primary calendar |
 
-The SQLite schema and DAO are implemented, but the UI does not currently use them. Session data is lost when the session ends or the app restarts.
+Manual task management and recommended ordering work without API credentials.
 
 ## Run locally
 
-Use Python 3.13 (tested locally with 3.13.7). From the repository root, run Streamlit with the
-project's virtual environment explicitly so it does not pick up another Python
-installation (such as Anaconda):
+Streamlit 1.68.0 requires Python 3.11 or newer. Python 3.13 matches the deployment
+instructions below. The app has been tested locally with Python 3.13.7, and
+the automated suite also passes on Python 3.11.9. From the
+repository root, run Streamlit with the project's virtual environment explicitly
+so it does not pick up another Python installation (such as Anaconda).
+
+On macOS or Linux, check that `python3 --version` reports a compatible version first.
 
 ```bash
 python3 -m venv .venv
@@ -25,7 +34,14 @@ python3 -m venv .venv
 .venv/bin/python -m streamlit run app.py
 ```
 
-On Windows, use `.venv\Scripts\python.exe` in place of `.venv/bin/python`.
+On Windows, the PowerShell example uses the Python launcher with Python 3.13 installed. Skip the first two commands if the project environment is already set up.
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
 If the default port is busy, add `--server.port PORT` to the Streamlit command,
 replacing `PORT` with a free local port number.
 Open the local URL printed by Streamlit and stop the server with `Ctrl+C`.
@@ -34,22 +50,40 @@ as the project interpreter before using its Run button. The chat agent needs
 `OPENAI_API_KEY` in a local `.env`, environment variable, or local
 `.streamlit/secrets.toml` for live responses. Do not commit either secrets file.
 
+### Enable local SQLite storage
+
+Stop Streamlit, then set these variables in the PowerShell session that launches the app. The example stores the database in your home directory. Omit the optional `TASK_DB_PATH` line in a fresh shell to use the default `data/tasks.db` under the repository.
+
+```powershell
+$env:TASK_STORAGE_MODE = "sqlite"
+$env:TASK_DB_PATH = Join-Path $HOME ".dads5250\tasks.db"
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+The app creates missing directories and schema objects, then reads the selected database on each rerun. Use the same path to reopen existing tasks. Changing paths selects a different database. Switching modes does not copy tasks between stores. To return to session storage, set `$env:TASK_STORAGE_MODE = "session"` and restart Streamlit.
+
+Use SQLite on a trusted, single-user machine. Every session pointed at the same file shares its records. The schema has no user accounts or per-user access controls. If storage cannot be opened, the app reports an error and stops loading tasks. It never switches to session storage automatically.
+
 ## Deploy on Streamlit Community Cloud
 
 1. Push the deployment branch to GitHub. In Community Cloud, select repository `TristanOther/dads5250-group-03-final-project`, that branch, and main file `app.py`.
 2. In **Advanced settings**, select Python **3.13** and paste the contents of `.streamlit/secrets.toml.example` into **Secrets**, replacing its placeholder with your own OpenAI API key. Keep `OPENAI_API_KEY` at the TOML root; Streamlit exposes root secrets as environment variables. Never commit the real key.
 3. Deploy. The root `requirements.txt` pins Streamlit to `1.68.0` and declares the other Python dependencies. No local credential files or external database are needed to open the app.
 
-The hosted chat needs `OPENAI_API_KEY`; without it, the page and task UI still load, but AI requests cannot run. There are no Google Calendar secrets to configure for the hosted UI. The separate calendar MCP tool uses desktop OAuth files in `~/.dads5250` and a localhost consent flow; it is unavailable on Community Cloud without a separate hosted authentication design. Missing calendar files do not block the app.
+Leave `TASK_STORAGE_MODE` unset or set it to `session`, and leave `CALENDAR_ENABLED` unset or set it to `false`. The hosted chat needs `OPENAI_API_KEY` for AI requests. Without it, the page and task UI still load. Desktop OAuth uses a localhost consent flow and files on the user's computer. Hosted Google authorization is unsupported. Do not upload Google credentials or tokens to the hosted app.
 
-**Demo data and privacy:** The UI keeps tasks, conversation history, and extracted document text in `st.session_state`, which is separate for each browser session but has no login or durable identity. Another person using the same browser session can see its data. SQLite is not connected to the UI; its default path is `data/tasks.db` under the repository and the database is created only when `initialize_database()` is called. The DAO has no user ID or access control, so connecting it directly to a public UI would share tasks across users. Community Cloud local files can disappear on restart, redeploy, or instance replacement. Do not use this academic demo for sensitive documents or expect durable task storage.
+**Demo data and privacy**
+
+The default UI keeps tasks, conversation history, and extracted document text in `st.session_state`. There is no login or durable identity. Anyone using the same browser session can see its data. Ending the session or restarting the app can clear it. Community Cloud local files can disappear on restart, redeploy, or instance replacement. Do not use this academic demo for sensitive documents or expect durable hosted storage.
 
 ## Folder structure
 
 ```text
 .
 ├── app.py                  Streamlit entry point, styles, navigation, and local UI flows
-├── requirements.txt        Python dependencies for the hosted app
+├── requirements.txt        Python dependencies for local and hosted use
+├── src/                    Chat, document processing, task management and Calendar MCP
+├── tests/                  Offline unit and Streamlit integration tests
 ├── .streamlit/
 │   ├── config.toml         Streamlit theme colors
 │   └── secrets.toml.example  Placeholder for Cloud secrets
@@ -70,121 +104,92 @@ User message or document
     → proposed task/steps, priority, deadline, or progress response
     → output validation and user confirmation (Ana)
     → task storage (Evan)
-    → later check-in or calendar action (Ana / Evan)
+    → later check-in or optional read-only availability check (Ana / Evan)
 ```
 
-The proposal calls for structured outputs so a task can move between the agent, UI, and database without each part guessing at the format. The standalone Calendar tool below is separate from the UI and chat.
+### Conversation and document context
 
-## Current in-memory data shapes
+`app.py` routes ordinary chat through `src/chat_service.py`. Input and scope checks precede the agent call. The agent returns a structured `AgentResponse` with a message, optional task suggestions and a clarification flag. Output validation runs before display. The conversation breakdown and editable approval forms use the same suggestions. The app saves only the values the user confirms.
 
-These are the exact shapes currently used inside `app.py`. They are implementation details of the UI prototype, **not yet an agreed backend contract**.
+General messages use `task_id=None`. A task chat uses the task UUID and includes the current saved task and step progress. `src/document_service.py` extracts text from attachments. Each conversation has its own attachments, duplicate detection and removal controls. Relevant extracted text can be sent to the AI for ordinary chat. Removing an attachment excludes it from future document context but does not erase prior messages.
 
-```python
-message = {
-    "role": "user",              # or "assistant"
-    "content": "Prepare slides",
-    "task_id": None,            # task UUID string when discussing a task
-}
+### Task storage and progress
 
-task = {
-    "id": "uuid-string",
-    "title": "Prepare slides",
-    "done": False,
-    "source_message": "Prepare slides",  # None for a task added directly
-}
-```
+`src/task_ui.py` selects session storage or calls `TaskService` in `src/task_service.py`. In SQLite mode, `src/database.py` initializes `src/schema.sql`, and `src/task_dao.py` manages SQLite operations. The database stores tasks, ordered steps and submission receipts. An approved task can retain its originating message. Conversation transcripts and uploaded files are not persisted in SQLite.
 
-`task_id` is the link between a task and its dedicated conversation. General conversation messages use `None`. The UI filters messages by `task_id` when a user opens a task.
+- Task and step UUIDs preserve identity across renames, reordering and duplicate titles. In SQLite mode, the form keeps a submission UUID for retries in the same session. Retrying the same request returns its saved task. Reusing the UUID with different data is rejected. Separate submissions may have identical titles.
+- SQLite edits use `edit_task_if_current()` with the original edit snapshot. The comparison and write share one transaction. A conflicting edit leaves the draft available for comparison with the latest saved version. Metadata-only edits omit unchanged steps. Failed transactions roll back.
+- SQLite status is `pending`, `in_progress` or `completed`. The dashboard groups the first two as open. Checking a task completes its steps. Checking the last unfinished step completes the parent. Reopening a task preserves checked steps, even when all are checked. Unchecking a step or adding an unfinished step reopens a completed parent. Editing a title alone preserves completion.
 
-## Proposed integration contracts for the team
+### Priorities and deadlines
 
-These are **suggestions to agree on before implementation**. They are not APIs implemented by this repository yet.
+Priority is optional (`high`, `medium` or `low`). New deadlines must be valid `YYYY-MM-DD` dates or blank. A date-only task becomes overdue after the due day. **Default order** preserves the saved sequence. **Recommended order** uses `prioritize_tasks()` in `src/priority_deadline.py` to rank open tasks in four groups. The order is overdue, due today, future and undated. Within each group it sorts by priority (unset last), deadline and task ID. Completed tasks follow in saved order. Sorting never rewrites records.
 
-### 1. Chat and agent boundary — Tristan + Ana
+Legacy timestamps retain their original display and stored values. Ranking uses the host's calendar day by default and the configured timezone for Calendar planning. Timestamps with offsets are converted to that zone for ranking. Invalid or timezone-naive timestamps rank as undated. The overdue indicator compares an offset-aware timestamp with the current instant.
 
-A chat handler should receive a validated user message, conversation history, optional active task ID, and optional document references. It should return text for the chat and, when appropriate, a *draft* structured task. Keep a draft separate from a saved task until the user confirms it.
-
-```python
-handle_message(
-    message: str,
-    history: list[dict],
-    active_task_id: str | None,
-    document_ids: list[str],
-) -> dict
-```
-
-Suggested result:
-
-```json
-{
-  "reply": "We can start by outlining the presentation. Does this plan look right?",
-  "task_draft": {
-    "title": "Prepare final presentation",
-    "steps": [
-      {"title": "Outline the key points", "done": false},
-      {"title": "Create the slides", "done": false}
-    ],
-    "priority": null,
-    "deadline": null
-  },
-  "needs_confirmation": true
-}
-```
-
-`reply` is always displayable text. `task_draft` may be `null` when no task is proposed. `priority` and `deadline` should remain `null` until known or confirmed; the agent should ask rather than present guesses as facts. Ana's output validation checks the result before the UI displays or saves it.
-
-### 2. Confirmed task and storage boundary — Ana + Evan
-
-After user confirmation, the UI should send a task with an ID and explicit steps to Evan's storage layer. The storage layer should return the saved task in the same agreed shape. Suggested fields:
-
-```json
-{
-  "id": "uuid-string",
-  "title": "Prepare final presentation",
-  "steps": [
-    {"id": "uuid-string", "title": "Outline the key points", "done": false}
-  ],
-  "priority": null,
-  "deadline": null,
-  "status": "in_progress",
-  "source_message": "I need to prepare my final presentation"
-}
-```
-
-Agree on allowed priority/status values, deadline timezone and format, and whether IDs are created by the UI or storage layer. The current `done` boolean is only a simple prototype and does not represent the planned step-level progress.
-
-### 3. Documents and external apps — Tristan + Evan
-
-For document upload, PDF, DOCX, TXT, and MD files are accepted in the chat window. Their contents is parsed into text and added to the conversation history to be stored.
-
-... PLACEHHOLDER External apps PLACEHHOLDER...
+For an explicit general-chat priority request, `src/task_planning.py` supplies up to 10 ranked open tasks within 4,000 JSON characters. Summaries include titles (up to 160 characters), priority, deadline and step counts. This request excludes conversation history, attachments, source messages and step text. It does not query Calendar or change tasks.
 
 ## Read-only Google Calendar availability
 
-Run these commands from the repository root with the virtual environment active.
+### Local setup
+
+Run the commands below in PowerShell from the repository root. Calendar works with either task storage mode.
 
 1. Follow the [Google Calendar Python setup guide](https://developers.google.com/workspace/calendar/api/quickstart/python) to enable the Calendar API, configure OAuth consent and create a **Desktop app** client. Add your Google account as a test user if required. Use only `https://www.googleapis.com/auth/calendar.freebusy` for this project.
-2. Create `~/.dads5250` under your home directory. Save the downloaded Desktop client JSON there as `credentials.json`. Keep this directory private and outside the repository.
-3. Run `python -m src.calendar_auth` and complete consent in your browser. The command saves `token.json` beside the credentials. Queries refresh expired tokens automatically. Rerun this command if access is revoked or the client changes.
-4. Adjust the timestamps below to cover a known busy period on your primary calendar. Compare the UTC intervals with your calendar.
+2. Create the private configuration directory outside the repository.
+
+   ```powershell
+   New-Item -ItemType Directory -Force -Path (Join-Path $HOME ".dads5250")
+   ```
+
+3. Save the downloaded Desktop client JSON as `credentials.json` in that directory. Run the authentication command explicitly and complete browser consent. It saves `token.json` beside the credentials. Queries refresh expired tokens automatically. Rerun authentication if access is revoked or the client changes. Keep both files private.
+4. Enable Calendar in the same shell and start the app. To use an existing SQLite database, also set the storage variables above before starting Streamlit.
 
 ```powershell
-python -c "import asyncio; from src.calendar_client import get_calendar_availability as check; print(asyncio.run(check('2027-01-04T09:00:00-05:00', '2027-01-04T17:00:00-05:00')))"
+.\.venv\Scripts\python.exe -m src.calendar_auth
+$env:CALENDAR_ENABLED = "true"
+$env:CALENDAR_TIMEZONE = "America/New_York"
+.\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-The async helper launches `python -m src.calendar_server` over local stdio. The server exposes one tool, `get_calendar_availability(start, end)`. Both timestamps require a UTC offset or `Z`. The end is exclusive. The tool calls only [FreeBusy query](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query) for `primary` and never reads or writes events.
+The default timezone is `America/New_York`. Use an IANA timezone name supported by the local Python installation. Set `$env:CALENDAR_ENABLED = "false"` and restart to disable the controls. Starting the app never launches consent. Only enable Calendar on a trusted local instance because all sessions on that instance use the same authorized Google account.
+
+### Check availability or plan tasks
+
+In **Integrations**, choose **Today** or **Tomorrow**, then **Check availability** or **Plan my tasks**. The result appears in Conversation. Supported chat examples include "Check my availability tomorrow" and "Plan my day around my calendar". A planning request inside a task chat considers only that task.
+
+The app checks 09:00 to 17:00 in the configured timezone, accounting for daylight saving time and excluding elapsed time today. The UI supports these two days and fixed hours. Check again if your calendar changes.
+
+`src/calendar_planning.py` uses the local MCP client on explicit requests. An availability check needs no AI call. For planning, the model receives bounded open-task summaries, the planning date and a maximum focus length. Exact calendar intervals stay local. Calendar commands and results are excluded from subsequent AI chat history.
+
+The model estimates one focus block per task in 15-minute increments up to 60 minutes. If estimates are unavailable or invalid, the app uses local estimates of 30 minutes, or 15 minutes for review when all steps are checked. Python places blocks in ranked order and shortens them to fit verified gaps. It skips gaps under 15 minutes. Suggestions never overlap, create events or update saved tasks. A fully booked day and an unavailable calendar produce different messages.
+
+### MCP interface
+
+To check the tool independently, adjust the timestamps to cover a known busy period and compare the UTC intervals with your calendar. This command contacts Google directly through the MCP tool and operates independently of the Streamlit enable flag.
+
+```powershell
+.\.venv\Scripts\python.exe -c "import asyncio; from src.calendar_client import get_calendar_availability as check; print(asyncio.run(check('2027-01-04T09:00:00-05:00', '2027-01-04T17:00:00-05:00')))"
+```
+
+The async client in `src/calendar_client.py` launches `python -m src.calendar_server` over local standard input and output using the Model Context Protocol (MCP). The FastMCP server exposes one tool, `get_calendar_availability(start, end)`. Both timestamps require a UTC offset or `Z`. The end is exclusive. The tool calls only [FreeBusy query](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query) for `primary`. It cannot create, change or delete events and does not request titles, attendees or descriptions.
 
 Use `busy` and `free` only when `status` is `ok`. Each list contains UTC start/end pairs within the requested range. A status of `unknown` includes an error code and message and supplies no intervals. Never schedule based on that result.
 
-Run the full offline suite with `python -m unittest discover -s tests`. No Google account or OAuth files are needed.
+The client checks that free and busy intervals cover the requested range exactly, with no gaps or overlap. Authentication problems, timeouts, unavailable calendars and malformed results provide no evidence of free time. The planner offers no schedule in these cases.
+
+## Automated tests
+
+Run the full offline suite from the repository root. Tests use temporary databases, synthetic documents and mocked services, including a local MCP stdio round trip. No live accounts or OAuth files are required.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
+```
+
+On macOS or Linux, run `.venv/bin/python -B -m unittest discover -s tests -v`.
 
 ## Team responsibilities
 
 - **Ana:** Streamlit setup, task breakdown with the user, progress check-ins, and output validation.
 - **Tristan:** Chat window, input validation, document upload, repository coordination, and technical report draft.
 - **Evan:** Task storage, priorities and deadlines, external integrations, and system validation.
-
-The current chat UI is a working local prototype that can connect to the agent. The task UI is a local prototype that can connect to storage.
-
-### TBD
- replace the temporary `local_reply` and session-only task list rather than duplicating these flows elsewhere.
